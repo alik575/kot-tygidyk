@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Кот-Тыгыдык: Ночной Дозор</title>
+<script async src="https://pikabu.ru" onload="initPkbSDK()"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; user-select: none; -webkit-tap-highlight-color: transparent; }
+  body { background: #07090f; display: flex; justify-content: center; align-items: center; height: 100vh; width: 100vw; overflow: hidden; font-family: sans-serif; color: #fff; }
+  canvas { background: #0d1326; box-shadow: 0 0 40px rgba(0,0,0,0.9); max-width: 100%; max-height: 100%; aspect-ratio: 16 / 9; touch-action: manipulation; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+canvas.width = 800; canvas.height = 450;
+
+const GROUND_Y = 345;
+let state = 'START', score = 0, combo = 0, shake = 0, soundEnabled = true, isPausedByTab = false;
+let speed = 6.2, frame = 0;
+
+// Данные игрока (сохраняются в облако Пикабу + локально)
+let saveData = {
+  bestScore: 0,
+  totalMugs: 0,
+  selectedSkin: 0,
+  unlockedSkins: [0]
+};
+
+const SKINS = [
+  { name: 'Ночной Мурзик', body: '#040609', eyes: '#2ed573', cost: 0 },
+  { name: 'Рыжий Бес', body: '#d35400', eyes: '#f1c40f', cost: 15 },
+  { name: 'Сиамский Принц', body: '#d2b48c', eyes: '#00d2d3', cost: 40 },
+  { name: 'Снежный Барсик', body: '#dfe6e9', eyes: '#54a0ff', cost: 80 },
+  { name: 'Кибер-Манул', body: '#2f3640', eyes: '#ff4757', cost: 150 }
+];
+
+// --- ИНТЕГРАЦИЯ SDK ПИКАБУ ИГР ---
+let pkbSdk = null;
+async function initPkbSDK() {
+  try {
+    if (window.PkbSDK) {
+      pkbSdk = await PkbSDK.init();
+      const cloud = pkbSdk.storage.get('cat_save');
+      if (cloud && typeof cloud === 'object') {
+        saveData = { ...saveData, ...cloud };
+      }
+      pkbSdk.gameStarted();
+    }
+  } catch (e) { console.log('Локальный запуск без платформы Пикабу'); }
+}
+
+// Загрузка локальной копии на случай теста вне Пикабу
+try {
+  const local = JSON.parse(localStorage.getItem('tygidyk_save_v3'));
+  if (local) saveData = { ...saveData, ...local };
+} catch (e) {}
+
+function saveProgress() {
+  try { localStorage.setItem('tygidyk_save_v3', JSON.stringify(saveData)); } catch (e) {}
+  if (pkbSdk && pkbSdk.storage) {
+    pkbSdk.storage.set('cat_save', saveData);
+  }
+}
+
+// Автопауза и отключение звука при сворачивании вкладки (требование Пикабу)
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    isPausedByTab = true;
+    if (audioCtx && audioCtx.state === 'running') audioCtx.suspend();
+  } else {
+    isPausedByTab = false;
+    if (audioCtx && soundEnabled && audioCtx.state === 'suspended') audioCtx.resume();
+  }
+});
+
+// --- ПРОЦЕДУРНЫЙ ЗВУК ---
+const AudioCtx = window.AudioContext || window.webkitAudioContext;
+let audioCtx = null;
+function initAudio() {
+  if (!audioCtx) audioCtx = new AudioCtx();
+  if (audioCtx.state === 'suspended' && !isPausedByTab) audioCtx.resume();
+}
+
+function playSound(type) {
+  if (!soundEnabled || !audioCtx || isPausedByTab) return;
+  const now = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+  osc.connect(gain); gain.connect(audioCtx.destination);
+  if (type === 'jump') {
+    osc.type = 'sine'; osc.frequency.setValueAtTime(220, now); osc.frequency.exponentialRampToValueAtTime(520, now + 0.12);
+    gain.gain.setValueAtTime(0.15, now); gain.gain.exponentialRampToValueAtTime(0.01, now + 0.12);
+    osc.start(now); osc.stop(now + 0.12);
+  } else if (type === 'smash') {
+    osc.type = 'triangle'; osc.frequency.setValueAtTime(1200, now); osc.frequency.exponentialRampToValueAtTime(300, now + 0.18);
+    gain.gain.setValueAtTime(0.25, now); gain.gain.exponentialRampToValueAtTime(0.01, now + 0.18);
+    osc.start(now); osc.stop(now + 0.18);
+  } else if (type === 'meow') {
+    osc.type = 'sawtooth'; osc.frequency.setValueAtTime(550, now); osc.frequency.linearRampToValueAtTime(750, now + 0.08); osc.frequency.exponentialRampToValueAtTime(420, now + 0.25);
+    gain.gain.setValueAtTime(0.1, now); gain.gain.exponentialRampToValueAtTime(0.01, now + 0.25);
+    osc.start(now); osc.stop(now + 0.25);
+  } else if (type === 'hit') {
+    osc.type = 'sawtooth'; osc.frequency.setValueAtTime(150, now); osc.frequency.exponentialRampToValueAtTime(45, now + 0.35);
+    gain.gain.setValueAtTime(0.3, now); gain.gain.exponentialRampToValueAtTime(0.01, now + 0.35);
+    osc.start(now); osc.stop(now + 0.35);
+  }
+}
+const cat = { x: 110, y: GROUND_Y - 40, w: 50, h: 40, vy: 0, gravity: 0.75, jumpPower: -13.5, grounded: true, jumps: 0 };
+let obstacles = [], mugs = [], particles = [], floatingTexts = [];
+let bgElements = [{ type: 'window', x: 180, w: 110, h: 150 }, { type: 'pic', x: 430, w: 60, h: 45 }, { type: 'window', x: 620, w: 110, h: 150 }];
+
+function handleAction(e) {
+  if (e && e.target !== canvas) return;
+  initAudio();
+
+  if (e && e.clientX) {
+    const rect = canvas.getBoundingClientRect();
+    const clickX = (e.clientX - rect.left) * (canvas.width / rect.width);
+    const clickY = (e.clientY - rect.top) * (canvas.height / rect.height);
+
+    // Кнопка звука
+    if (clickX > canvas.width - 65 && clickY < 60) {
+      soundEnabled = !soundEnabled;
+      return;
+    }
+
+    // Кнопка смены окраса кота на стартовом экране или экране проигрыша
+    if ((state === 'START' || state === 'GAMEOVER') && clickY > 335 && clickY < 395) {
+      let nextIdx = (saveData.selectedSkin + 1) % SKINS.length;
+      const skin = SKINS[nextIdx];
+      if (saveData.unlockedSkins.includes(nextIdx)) {
+        saveData.selectedSkin = nextIdx;
+        playSound('meow');
+        saveProgress();
+      } else if (saveData.totalMugs >= skin.cost) {
+        saveData.totalMugs -= skin.cost;
+        saveData.unlockedSkins.push(nextIdx);
+        saveData.selectedSkin = nextIdx;
+        playSound('smash');
+        saveProgress();
+      } else {
+        // Если не хватает кружек — листаем дальше к доступному окрасу
+        saveData.selectedSkin = 0;
+        playSound('jump');
+      }
+      return;
+    }
+  }
+
+  if (state === 'START' || state === 'GAMEOVER') {
+    resetGame(); state = 'PLAY'; playSound('meow'); return;
+  }
+
+  if (state === 'PLAY' && cat.jumps < 2) {
+    cat.vy = cat.jumpPower; cat.grounded = false; cat.jumps++;
+    playSound('jump'); spawnParticles(cat.x + 20, cat.y + cat.h, '#4a69bd', 7);
+  }
+}
+
+window.addEventListener('keydown', e => { if (e.code === 'Space' || e.code === 'ArrowUp') handleAction(); });
+canvas.addEventListener('pointerdown', handleAction);
+
+function resetGame() {
+  score = 0; speed = 6.2; frame = 0; combo = 0; shake = 0;
+  obstacles = []; mugs = []; particles = []; floatingTexts = [];
+  cat.y = GROUND_Y - cat.h; cat.vy = 0; cat.grounded = true; cat.jumps = 0;
+}
+
+function spawnParticles(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    particles.push({ x, y, vx: (Math.random() - 0.5) * 9, vy: (Math.random() - 1.1) * 7, size: Math.random() * 5 + 2, color, life: 28 });
+  }
+}
+
+function update() {
+  if (isPausedByTab) return;
+  if (shake > 0) shake *= 0.85; if (shake < 0.5) shake = 0;
+  if (state !== 'PLAY') return;
+  frame++; speed += 0.0016;
+
+  bgElements.forEach(el => { el.x -= speed * 0.35; if (el.x + el.w < -50) el.x = canvas.width + 60; });
+
+  cat.vy += cat.gravity; cat.y += cat.vy;
+  if (cat.y >= GROUND_Y - cat.h) { cat.y = GROUND_Y - cat.h; cat.vy = 0; cat.grounded = true; cat.jumps = 0; }
+
+  const spawnRate = Math.max(52, Math.floor(108 - speed * 3));
+  if (frame % spawnRate === 0) {
+    const r = Math.random();
+    if (r < 0.42) obstacles.push({ type: 'slipper', x: canvas.width, y: GROUND_Y - 22, w: 42, h: 22, speedMult: 1 });
+    else if (r < 0.62 && score > 80) obstacles.push({ type: 'vacuum', x: canvas.width, y: GROUND_Y - 18, w: 54, h: 18, speedMult: 1.25 });
+    else mugs.push({ x: canvas.width, tableY: GROUND_Y - 56, w: 56, h: 56, mugBroken: false, missed: false });
+  }
+
+  for (let i = obstacles.length - 1; i >= 0; i--) {
+    let o = obstacles[i]; o.x -= speed * o.speedMult;
+    if (cat.x + 10 < o.x + o.w - 6 && cat.x + cat.w - 10 > o.x + 6 && cat.y + cat.h - 4 > o.y + 5) {
+      state = 'GAMEOVER'; shake = 14; playSound('hit');
+      if (score > saveData.bestScore) saveData.bestScore = Math.floor(score);
+      saveProgress();
+      spawnParticles(cat.x + 25, cat.y + 20, '#ff4757', 25);
+    }
+    if (o.x + o.w < 0) obstacles.splice(i, 1);
+  }
+
+  for (let i = mugs.length - 1; i >= 0; i--) {
+    let m = mugs[i]; m.x -= speed;
+    if (!m.mugBroken && cat.x + cat.w > m.x + 8 && cat.x < m.x + 48 && cat.y + cat.h >= m.tableY - 28 && cat.y <= m.tableY + 12) {
+      m.mugBroken = true; combo++; saveData.totalMugs++;
+      const bonus = 50 * combo; score += bonus; shake = 7; playSound('smash');
+      if (combo > 1) playSound('meow');
+      spawnParticles(m.x + 25, m.tableY - 10, '#f1c40f', 18);
+      floatingTexts.push({ text: `+${bonus} (x${combo})`, x: m.x + 10, y: m.tableY - 25, color: '#f1c40f', life: 45 });
+    }
+    if (!m.mugBroken && !m.missed && m.x + m.w < cat.x) { m.missed = true; combo = 0; }
+    if (m.x + m.w < 0) mugs.splice(i, 1);
+  }
+
+  for (let i = particles.length - 1; i >= 0; i--) {
+    let p = particles[i]; p.x += p.vx; p.y += p.vy; p.vy += 0.32; p.life--;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  for (let i = floatingTexts.length - 1; i >= 0; i--) {
+    let ft = floatingTexts[i]; ft.y -= 1.2; ft.life--;
+    if (ft.life <= 0) floatingTexts.splice(i, 1);
+  }
+  score += 0.15;
+}
+function draw() {
+  ctx.save();
+  if (shake > 0) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+
+  const wallGrad = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+  wallGrad.addColorStop(0, '#0b1021'); wallGrad.addColorStop(1, '#18223f');
+  ctx.fillStyle = wallGrad; ctx.fillRect(0, 0, canvas.width, GROUND_Y);
+  ctx.fillStyle = '#090c14'; ctx.fillRect(0, GROUND_Y, canvas.width, canvas.height - GROUND_Y);
+  ctx.fillStyle = '#222f52'; ctx.fillRect(0, GROUND_Y - 5, canvas.width, 5);
+
+  bgElements.forEach(el => {
+    if (el.type === 'window') {
+      ctx.fillStyle = '#111b36'; ctx.fillRect(el.x, 70, el.w, el.h);
+      ctx.strokeStyle = '#253561'; ctx.lineWidth = 4; ctx.strokeRect(el.x, 70, el.w, el.h);
+      if (el.x > 400) { ctx.fillStyle = 'rgba(241,196,15,0.25)'; ctx.beginPath(); ctx.arc(el.x + 75, 110, 20, 0, Math.PI * 2); ctx.fill(); }
+      ctx.beginPath(); ctx.moveTo(el.x + el.w / 2, 70); ctx.lineTo(el.x + el.w / 2, 70 + el.h);
+      ctx.moveTo(el.x, 120); ctx.lineTo(el.x + el.w, 120); ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#253561'; ctx.lineWidth = 3; ctx.strokeRect(el.x, 110, el.w, el.h);
+      ctx.fillStyle = '#141e3b'; ctx.fillRect(el.x + 3, 113, el.w - 6, el.h - 6);
+    }
+  });
+
+  mugs.forEach(m => {
+    ctx.fillStyle = '#1b2647'; ctx.fillRect(m.x, m.tableY, m.w, m.h);
+    ctx.fillStyle = '#293866'; ctx.fillRect(m.x - 3, m.tableY, m.w + 6, 6);
+    if (!m.mugBroken) {
+      ctx.fillStyle = '#f1c40f'; ctx.shadowColor = '#f1c40f'; ctx.shadowBlur = 10;
+      ctx.fillRect(m.x + 18, m.tableY - 18, 16, 18);
+      ctx.strokeStyle = '#f1c40f'; ctx.lineWidth = 3; ctx.strokeRect(m.x + 32, m.tableY - 14, 6, 10);
+      ctx.shadowBlur = 0;
+    }
+  });
+
+  obstacles.forEach(o => {
+    if (o.type === 'slipper') {
+      ctx.fillStyle = '#ff4757'; ctx.beginPath(); ctx.roundRect(o.x, o.y, o.w, o.h, [12, 12, 4, 4]); ctx.fill();
+      ctx.fillStyle = '#ff6b81'; ctx.fillRect(o.x + 6, o.y + 4, 18, 5);
+    } else {
+      ctx.fillStyle = '#2f3542'; ctx.beginPath(); ctx.roundRect(o.x, o.y, o.w, o.h, [9, 9, 2, 2]); ctx.fill();
+      ctx.fillStyle = '#1e90ff'; ctx.shadowColor = '#1e90ff'; ctx.shadowBlur = 8;
+      ctx.beginPath(); ctx.arc(o.x + 14, o.y + 6, 3, 0, Math.PI * 2); ctx.fill(); ctx.shadowBlur = 0;
+    }
+  });
+
+  // Отрисовка кота с выбранным окрасом
+  const skin = SKINS[saveData.selectedSkin] || SKINS[0];
+  ctx.save(); ctx.translate(cat.x, cat.y);
+  if (!cat.grounded) { ctx.translate(22, 20); ctx.rotate(cat.vy * 0.02); ctx.translate(-22, -20); }
+  ctx.fillStyle = skin.body;
+  const legSwing = cat.grounded && state === 'PLAY' ? Math.sin(frame * 0.45) * 7 : 4;
+  ctx.fillRect(8 + legSwing, 32, 6, 10); ctx.fillRect(30 - legSwing, 32, 6, 10);
+  ctx.beginPath(); ctx.roundRect(0, 10, 44, 25, 11); ctx.arc(38, 12, 13, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(30, 4); ctx.lineTo(32, -8); ctx.lineTo(39, 2); ctx.moveTo(40, 2); ctx.lineTo(46, -8); ctx.lineTo(48, 5); ctx.fill();
+  ctx.strokeStyle = skin.body; ctx.lineWidth = 6; ctx.lineCap = 'round';
+  let tailWag = Math.sin(frame * 0.25) * 6;
+  ctx.beginPath(); ctx.moveTo(4, 18); ctx.quadraticCurveTo(-15, 4 + tailWag, -7, -11 + tailWag); ctx.stroke();
+  ctx.fillStyle = skin.eyes; ctx.shadowColor = skin.eyes; ctx.shadowBlur = 10;
+  ctx.beginPath(); ctx.arc(41, 10, 2.6, 0, Math.PI * 2); ctx.arc(47, 10, 2.6, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+
+  particles.forEach(p => { ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, p.size, p.size); });
+  floatingTexts.forEach(ft => { ctx.fillStyle = ft.color; ctx.font = 'bold 20px sans-serif'; ctx.textAlign = 'center'; ctx.fillText(ft.text, ft.x, ft.y); });
+
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 24px sans-serif'; ctx.textAlign = 'left'; ctx.fillText(`Тыгыдык: ${Math.floor(score)}`, 22, 38);
+  ctx.font = '16px sans-serif'; ctx.fillStyle = '#a4b0be'; ctx.fillText(`Рекорд: ${saveData.bestScore}  •  Кружек разбито: ${saveData.totalMugs}`, 22, 62);
+  if (combo > 1) { ctx.fillStyle = '#f1c40f'; ctx.font = 'bold 18px sans-serif'; ctx.fillText(`КОМБО x${combo}!`, 22, 86); }
+
+  ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.beginPath(); ctx.roundRect(canvas.width - 58, 16, 42, 36, 8); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = '18px sans-serif'; ctx.textAlign = 'center'; ctx.fillText(soundEnabled ? '🔊' : '🔇', canvas.width - 37, 40);
+
+  if (state === 'START' || state === 'GAMEOVER') {
+    ctx.fillStyle = 'rgba(7, 9, 15, 0.85)'; ctx.fillRect(0, 0, canvas.width, canvas.height); ctx.textAlign = 'center';
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 34px sans-serif'; ctx.fillText(state === 'START' ? 'КОТ-ТЫГЫДЫК: НОЧНОЙ ДОЗОР' : 'ХОЗЯИН ПРОСНУЛСЯ!', canvas.width / 2, 130);
+    if (state === 'GAMEOVER') { ctx.fillStyle = '#f1c40f'; ctx.font = 'bold 24px sans-serif'; ctx.fillText(`Итоговый счёт: ${Math.floor(score)}`, canvas.width / 2, 175); }
+    ctx.font = '18px sans-serif'; ctx.fillStyle = '#2ed573'; ctx.fillText('Перепрыгивай тапки и пылесосы • Сбивай кружки (+50)', canvas.width / 2, 220);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 20px sans-serif'; ctx.fillText('Нажми на экран или ПРОБЕЛ (есть двойной прыжок!)', canvas.width / 2, 270);
+
+    // Кнопка выбора/покупки окраса кота
+    const nextIdx = (saveData.selectedSkin + 1) % SKINS.length;
+    const nextSkin = SKINS[nextIdx];
+    const isUnlocked = saveData.unlockedSkins.includes(nextIdx);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+    ctx.beginPath(); ctx.roundRect(canvas.width / 2 - 220, 335, 440, 48, 12); ctx.fill();
+    ctx.fillStyle = '#f1c40f'; ctx.font = 'bold 17px sans-serif';
+    const btnText = isUnlocked
+      ? `Кот: ${skin.name} (нажми сюда для смены)`
+      : `Открыть «${nextSkin.name}» за ${nextSkin.cost} кружек (у вас: ${saveData.totalMugs})`;
+    ctx.fillText(btnText, canvas.width / 2, 365);
+  }
+  ctx.restore();
+}
+
+function loop() { update(); draw(); requestAnimationFrame(loop); }
+loop();
+</script>
+</body>
+</html>
